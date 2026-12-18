@@ -71,6 +71,17 @@ does that to every enabled TV that isn't paused, all at once (`POST /api/restart
 the Chromecast itself: on cast firmware 1.50 a reboot needs a Google-issued local auth token, so a TV
 that is fully frozen or off the network still needs its power cycled.
 
+## TVs that get a new IP
+
+The router hands out TV addresses by DHCP, so a TV can come back at a new IP (all but one did on
+2026-11-17). When a TV with a UUID has been offline for 45 s, or a different device answers at its IP,
+Cast Manager searches the TV subnets for its UUID (each device's `:8008/setup/eureka_info`, which works
+across subnets where mDNS doesn't), saves the new IP to `config.json` and reconnects on the next pass.
+One search covers every TV, and runs at most every 5 minutes. **Find moved TVs** on the page runs one now.
+
+`find_subnets` (list of CIDR, optional) sets the subnets searched; by default it's the /24 of every
+configured TV.
+
 ## Start with Windows
 
 From an elevated PowerShell:

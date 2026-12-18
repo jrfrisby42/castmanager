@@ -12,7 +12,10 @@ import threading
 from urllib.parse import urlsplit
 
 DEFAULTS = {"port": 8765, "check_interval_s": 20, "refresh_interval_s": 10800, "takeover": "idle_only",
-            "dashboard_url": "https://dashboard.frazil.app", "dashboard_api_key": "", "tvs": []}
+            "dashboard_url": "https://dashboard.frazil.app", "dashboard_api_key": "", "tvs": [],
+            # Subnets searched for a TV that stopped answering at its IP (CIDR). Empty = the /24 of
+            # every configured TV.
+            "find_subnets": []}
 TAKEOVER_MODES = ("idle_only", "always")
 
 # A run of 16+ URL-safe characters looks like a token (display links use 43).
@@ -85,6 +88,7 @@ class ConfigStore:
         if cfg["takeover"] not in TAKEOVER_MODES:
             raise ValueError(f"takeover must be one of {TAKEOVER_MODES}")
         cfg["port"] = int(cfg["port"])
+        cfg["find_subnets"] = [str(ipaddress.IPv4Network(n, strict=False)) for n in cfg["find_subnets"] or []]
         cfg["check_interval_s"] = max(5, int(cfg["check_interval_s"]))
         # 0 turns the scheduled refresh off; anything else is at least 10 minutes.
         refresh = int(cfg["refresh_interval_s"] or 0)
@@ -114,6 +118,14 @@ class ConfigStore:
                 if tv["id"] == tv_id:
                     return dict(tv)
         return None
+
+    def find_subnets(self):
+        """Subnets to search for TVs that moved: find_subnets, else each configured TV's /24."""
+        with self._lock:
+            nets = list(self._cfg["find_subnets"])
+            if not nets:
+                nets = [str(ipaddress.IPv4Network(tv["ip"] + "/24", strict=False)) for tv in self._cfg["tvs"]]
+            return list(dict.fromkeys(nets))
 
     def save(self):
         with self._lock:

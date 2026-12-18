@@ -23,6 +23,11 @@ POKE_SETTLE_S = 1.0           # coalesce a burst of device change events into on
 CAST_GRACE_S = 20             # after a cast, a TV briefly reporting idle is still launching
 RESTART_PAUSE_S = 3           # soft restart: idle time between quitting the app and casting again
 EVENTS_KEPT = 200
+# A TV that stops answering at its IP may just have a new DHCP address (all but one TV moved on
+# 2026-11-17). After FIND_AFTER_S offline, or when another device answers at its IP, search the TV
+# subnets for its UUID and follow it. One search covers every TV; at most one per FIND_MIN_GAP_S.
+FIND_AFTER_S = 45
+FIND_MIN_GAP_S = 300
 
 
 def _fmt_s(seconds):
@@ -94,11 +99,16 @@ class TVState:
 
 
 class Watchdog:
-    def __init__(self, store, backend, clock=time.time, sleep=time.sleep):
+    def __init__(self, store, backend, clock=time.time, sleep=time.sleep, spawn=None):
         self.store = store
         self.backend = backend
         self.clock = clock
         self.sleep = sleep
+        # How the device search runs: a background thread (tests pass a synchronous runner).
+        self.spawn = spawn or (lambda fn: threading.Thread(target=fn, daemon=True).start())
+        self._finding = False
+        self._last_find = None
+        self.last_find_result = None   # {"t", "subnets", "found", "moved"} of the last search
         self._states = {}
         self._locks = {}
         self._meta = threading.Lock()
@@ -202,6 +212,8 @@ class Watchdog:
             self._retry_later(st, now)
             log.warning("%s (%s): connect failed: %s; retry in %ds", tv["name"], tv["ip"], e, st.backoff_s)
             self._set_status(tv, st, "offline")
+            if tv["uuid"] and now - st.offline_since >= FIND_AFTER_S:
+                self.request_find(f'{tv["name"]} offline')
             return None
         st.backoff_s = st.next_attempt = 0
         st.offline_since = None
@@ -287,6 +299,8 @@ class Watchdog:
             st.now_showing = dev.display_name or "nothing"
 
             refusal = cast_refusal(tv, tv, dev)
+            if refusal == "wrong device at this IP":
+                self.request_find(f"another device answers at {tv['name']}'s IP")
             if refusal in ("wrong device at this IP", "no UUID in config"):
                 self._set_status(tv, st, "wrong device" if refusal.startswith("wrong") else "no UUID set")
                 return
@@ -333,6 +347,65 @@ class Watchdog:
                     self._soft_restart(tv, st, "auto soft restart (re-cast didn't take)")
                 else:
                     self._safe_cast(tv, st, handle, dev, reason, now)
+
+    # ------------------------------------------------------------ following TVs that moved
+
+    def request_find(self, reason, force=False):
+        """Start a device search unless one is running or ran in the last FIND_MIN_GAP_S
+        (force skips the gap, for the web page's Find button). Returns True when started."""
+        now = self.clock()
+        with self._meta:
+            if self._finding:
+                return False
+            if not force and self._last_find is not None and now - self._last_find < FIND_MIN_GAP_S:
+                return False
+            self._finding, self._last_find = True, now
+
+        def go():
+            try:
+                self.find_moved(reason)
+            except Exception:
+                log.exception("device search failed")
+            finally:
+                self._finding = False
+        self.spawn(go)
+        return True
+
+    def find_now(self):
+        """Run a device search now, in the caller's thread (the web page's Find button).
+        Returns the result, or None when a search is already running."""
+        with self._meta:
+            if self._finding:
+                return None
+            self._finding, self._last_find = True, self.clock()
+        try:
+            self.find_moved("Find button")
+            return self.last_find_result
+        finally:
+            self._finding = False
+
+    def find_moved(self, reason=""):
+        """Search the TV subnets for every configured UUID and point each TV found at a new IP
+        there. The next check reconnects it (_track_config sees the IP change). Returns the ids moved."""
+        subnets = self.store.find_subnets()
+        log.info("device search (%s): %s", reason or "manual", ", ".join(subnets))
+        found = self.backend.find(subnets)
+        moved = []
+        tvs = [t for t in self.store.tvs() if t["uuid"]]
+        for tv in tvs:
+            ip = found.get(tv["uuid"])
+            if not ip or ip == tv["ip"]:
+                continue
+            self.store.update_tv(tv["id"], {"ip": ip})
+            moved.append(tv["id"])
+            self._event(tv, f'found at new IP {ip} (was {tv["ip"]})')
+            log.warning("%s: found at new IP %s (was %s); config updated", tv["name"], ip, tv["ip"])
+        missing = [t["name"] for t in tvs if t["uuid"] not in found]
+        log.info("device search done: %d of %d TVs found, %d moved%s", len(tvs) - len(missing), len(tvs),
+                 len(moved), f'; not found: {", ".join(missing)}' if missing else "")
+        self.last_find_result = {"t": self.clock(), "subnets": subnets, "found": len(tvs) - len(missing),
+                                 "moved": moved, "missing": missing}
+        return moved
 
     def check_once(self):
         for tv in self.store.tvs():

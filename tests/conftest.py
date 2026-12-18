@@ -43,5 +43,5 @@ def make(tmp_path):
             devices = {t["ip"]: FakeDevice(uuid=t["uuid"] or "x") for t in tvs}
         backend = FakeBackend(devices)
         clock = Clock()
-        return store, backend, Watchdog(store, backend, clock=clock), clock
+        return store, backend, Watchdog(store, backend, clock=clock, spawn=lambda fn: fn()), clock
     return _make

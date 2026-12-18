@@ -31,6 +31,7 @@
 <div>
   <button onclick="openForm(null)">Add TV</button>
   <button onclick="discover()">Discover</button>
+  <button onclick="findMoved()" title="Search the TV subnets for each TV's device ID and follow any TV that got a new IP">Find moved TVs</button>
   <button onclick="restartAll()" title="Reconnect, quit the app and re-cast every enabled, unpaused TV">Restart all</button>
 </div>
 <div id="msg"></div>
@@ -184,6 +185,17 @@ async function lookup() {
     document.getElementById('f-uuid').value = d.uuid;
     say('Found ' + d.name);
   } catch (e) { say(e.message, true); }
+}
+
+async function findMoved() {
+  say('Searching the TV subnets (about 10 seconds)...');
+  try {
+    const r = await call('POST', '/api/find');
+    let msg = `Found ${r.found} TVs; ` + (r.moved.length ? 'moved to a new IP: ' + r.moved.join(', ') : 'none moved');
+    if (r.missing.length) msg += '. Not found: ' + r.missing.join(', ');
+    say(msg, r.missing.length > 0);
+  } catch (e) { say('Search failed: ' + e.message, true); }
+  refresh();
 }
 
 async function discover() {

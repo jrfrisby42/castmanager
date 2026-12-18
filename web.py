@@ -161,6 +161,19 @@ def create_app(store, watchdog, backend, dashboard=None):
             log.warning("discover failed: %s", e)
             raise HTTPException(502, f"discover failed: {e}")
 
+    @app.post("/api/find")
+    def find():
+        """Search the TV subnets for every TV's UUID and follow any that moved to a new IP."""
+        try:
+            res = watchdog.find_now()
+        except Exception as e:
+            log.warning("device search failed: %s", e)
+            raise HTTPException(502, f"search failed: {e}")
+        if res is None:
+            raise HTTPException(409, "a search is already running")
+        names = {t["id"]: t["name"] for t in store.tvs()}
+        return {**res, "moved": [names.get(i, i) for i in res["moved"]]}
+
     @app.get("/api/alert-emails")
     def get_alert_emails():
         if not dashboard.configured():

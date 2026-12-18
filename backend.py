@@ -1,6 +1,10 @@
 """Cast layer. The watchdog only talks to a CastBackend, so tests (and --fake) swap in FakeBackend
 and never touch a real Chromecast."""
+import concurrent.futures
+import ipaddress
+import json
 import threading
+import urllib.request
 from dataclasses import dataclass, field
 
 DASHCAST_APP_ID = "84912283"
@@ -43,6 +47,30 @@ class CastBackend:
     def discover(self):
         """Return a list of {"name", "ip", "uuid", "model"} seen by mDNS."""
         raise NotImplementedError
+
+    def find(self, subnets):
+        """Search the given subnets (CIDR strings) for Cast devices. Return {uuid: ip}."""
+        raise NotImplementedError
+
+
+def _subnet_hosts(subnets):
+    hosts = []
+    for net in subnets:
+        hosts.extend(str(h) for h in ipaddress.IPv4Network(net, strict=False).hosts())
+    return list(dict.fromkeys(hosts))
+
+
+def eureka_uuid(ip, timeout=1.5):
+    """The Cast device UUID at ip from its :8008 setup page, or None. Works across subnets,
+    where mDNS discovery does not reach."""
+    url = f"http://{ip}:8008/setup/eureka_info?params=name,device_info,ssdp_udn"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            d = json.loads(r.read())
+    except Exception:
+        return None
+    udn = (d.get("device_info") or {}).get("ssdp_udn") or d.get("ssdp_udn") or ""
+    return udn.strip().lower() or None
 
 
 # ---------------------------------------------------------------- real pychromecast backend
@@ -134,6 +162,15 @@ class PyChromecastBackend(CastBackend):
         info = at_ip[0].cast_info
         return {"name": info.friendly_name or "", "uuid": str(info.uuid).lower()}
 
+    def find(self, subnets, workers=64):
+        found = {}
+        with concurrent.futures.ThreadPoolExecutor(workers) as ex:
+            hosts = _subnet_hosts(subnets)
+            for ip, uuid in zip(hosts, ex.map(eureka_uuid, hosts)):
+                if uuid:
+                    found[uuid] = ip
+        return found
+
     def discover(self):
         import pychromecast
         infos, browser = pychromecast.discovery.discover_chromecasts(timeout=5)
@@ -220,6 +257,13 @@ class FakeBackend(CastBackend):
     def lookup(self, ip):
         dev = self._dev(ip)
         return {"name": dev.name, "uuid": dev.uuid}
+
+    def find(self, subnets):
+        with self._lock:
+            self.calls.append(("find", ",".join(subnets), None))
+        nets = [ipaddress.IPv4Network(n, strict=False) for n in subnets]
+        return {d.uuid.lower(): ip for ip, d in self.devices.items()
+                if d.reachable and any(ipaddress.IPv4Address(ip) in n for n in nets)}
 
     def discover(self):
         return [{"name": d.name, "ip": ip, "uuid": d.uuid, "model": "Fake"}

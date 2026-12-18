@@ -4,3 +4,4 @@ config.json.tmp
 logs/
 __pycache__/
 .pytest_cache/
+config.json.bak*
